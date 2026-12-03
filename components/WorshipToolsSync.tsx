@@ -1,0 +1,427 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CaptureSource,
+  isCaptureAvailable,
+  listElectronCaptureSources,
+  setElectronCaptureSource,
+} from "@/lib/electronBridge";
+import { listImportedVersionNames, loadBibleVersion } from "@/lib/bibleDb";
+import { ImportedVerse } from "@/lib/bibleParse";
+import { matchDetectedReference, StableDetector } from "@/lib/worshipToolsSync";
+
+interface PersistedSettings {
+  sourceId: string | null;
+  sourceName: string | null;
+  versionName: string | null;
+  enabled: boolean;
+}
+
+const SETTINGS_KEY = "verseflow:worshiptools-sync";
+const OCR_INTERVAL_MS = 2000;
+// OCR accuracy/speed on a full slide doesn't improve past this; capturing
+// at the source's native resolution (often 1080p+) would only slow every
+// poll down for no benefit.
+const MAX_OCR_WIDTH = 1280;
+
+function loadSettings(): PersistedSettings {
+  const fallback: PersistedSettings = { sourceId: null, sourceName: null, versionName: null, enabled: false };
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
+    return {
+      sourceId: parsed.sourceId ?? null,
+      sourceName: parsed.sourceName ?? null,
+      versionName: parsed.versionName ?? null,
+      enabled: parsed.enabled ?? false,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveSettings(settings: PersistedSettings) {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+// Grabs the whole current video frame — no cropping, so there's nothing
+// to set up by hand. Downscaled to a fixed max width so OCR'ing a full
+// 1080p+ capture every couple of seconds stays fast regardless of the
+// source's native resolution.
+function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const scale = Math.min(1, MAX_OCR_WIDTH / vw);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(vw * scale);
+  canvas.height = Math.round(vh * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+// Cheap "is this literally the same frame as last time" signature — not a
+// real hash, just a sum over a tiny downsampled grid, enough to catch the
+// known Windows bug where screen/window capture gets stuck silently
+// replaying one stale frame (Chromium's WGC capturer failing to deliver
+// new ones). Good enough to flag that, not meant for anything stricter.
+function frameSignature(canvas: HTMLCanvasElement): number | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const w = Math.min(16, canvas.width);
+  const h = Math.min(16, canvas.height);
+  if (w <= 0 || h <= 0) return null;
+  const { data } = ctx.getImageData(0, 0, w, h);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum = (sum + data[i]) | 0;
+  return sum;
+}
+
+const FROZEN_FRAME_WARNING_MS = 6000;
+
+export interface WorshipToolsSyncProps {
+  // Fired once a reference has been read back-to-back and resolved
+  // against the selected Bible version — the parent re-uses its existing
+  // "add to déroulé + show live" flow, exactly as if the user had clicked
+  // a search result themselves.
+  onVerseDetected: (reference: string, text: string, version: string) => void;
+}
+
+export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncProps) {
+  const [available, setAvailable] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [settings, setSettings] = useState<PersistedSettings>(() => loadSettings());
+  const [sources, setSources] = useState<CaptureSource[] | null>(null);
+  const [loadingSources, setLoadingSources] = useState(false);
+  const [stream, setStream] = useState<MediaStream | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [lastDetection, setLastDetection] = useState<{ reference: string; at: number } | null>(null);
+  const [lastPollAt, setLastPollAt] = useState<number | null>(null);
+  const [lastOcrText, setLastOcrText] = useState<string>("");
+  const [lastParsedReference, setLastParsedReference] = useState<string | null>(null);
+  const [frozenCapture, setFrozenCapture] = useState(false);
+  const [previewTick, setPreviewTick] = useState(0);
+
+  const [importedNames, setImportedNames] = useState<string[]>([]);
+  const [verses, setVerses] = useState<ImportedVerse[] | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const detectorRef = useRef(new StableDetector(2));
+  const frameSigRef = useRef<{ sig: number; since: number } | null>(null);
+
+  useEffect(() => {
+    setAvailable(isCaptureAvailable());
+    setImportedNames(listImportedVersionNames());
+  }, []);
+
+  useEffect(() => {
+    const name = settings.versionName ?? importedNames[0] ?? null;
+    if (!name) {
+      setVerses(null);
+      return;
+    }
+    let cancelled = false;
+    loadBibleVersion(name).then((v) => {
+      if (!cancelled) setVerses(v ?? []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.versionName, importedNames]);
+
+  const updateSettings = useCallback((patch: Partial<PersistedSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveSettings(next);
+      return next;
+    });
+  }, []);
+
+  const stopStream = useCallback(() => {
+    setStream((prev) => {
+      prev?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+  }, []);
+
+  useEffect(() => stopStream, [stopStream]);
+
+  const openPicker = async () => {
+    setStatusError(null);
+    setLoadingSources(true);
+    try {
+      const list = await listElectronCaptureSources();
+      setSources(list);
+    } catch {
+      setStatusError("Impossible de lister les fenêtres disponibles.");
+    } finally {
+      setLoadingSources(false);
+    }
+  };
+
+  const chooseSource = async (source: CaptureSource) => {
+    setStatusError(null);
+    try {
+      await setElectronCaptureSource(source.id);
+      const media = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      media.getVideoTracks()[0]?.addEventListener("ended", () => {
+        stopStream();
+        setStatusError("La capture s'est arrêtée (fenêtre fermée ?). Resélectionnez la source.");
+      });
+      stopStream();
+      setStream(media);
+      updateSettings({ sourceId: source.id, sourceName: source.name });
+      detectorRef.current.reset();
+      frameSigRef.current = null;
+      setFrozenCapture(false);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : "Échec de la capture de cette source.");
+    }
+  };
+
+  // Attach/detach the chosen stream to the hidden <video> element used
+  // both for the live preview thumbnail and the OCR polling loop.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = stream;
+    if (stream) video.play().catch(() => {});
+  }, [stream]);
+
+  // Setup-mode preview only: redraw the full frame every second so the
+  // user can see what's actually being captured, without running this
+  // (slightly wasteful) draw loop once the panel is collapsed. Purely
+  // informational now — there's no rectangle to position against it.
+  useEffect(() => {
+    if (!expanded || !stream) return;
+    const video = videoRef.current;
+    const canvas = previewCanvasRef.current;
+    if (!video || !canvas) return;
+    const id = setInterval(() => {
+      if (!video.videoWidth) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
+      setPreviewTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [expanded, stream]);
+
+  // The actual sync loop: OCR the whole captured frame, resolve any
+  // recognized reference to a verse, and fire onVerseDetected once a
+  // *new* reference reads stable twice in a row. Runs whenever a stream
+  // is attached and the user has enabled sync — independent of whether
+  // the setup panel is expanded, since the whole point is to keep
+  // working unattended through a service.
+  useEffect(() => {
+    if (!settings.enabled || !stream || !verses || verses.length === 0) return;
+    const video = videoRef.current;
+    if (!video) return;
+    let cancelled = false;
+    let running = false;
+    const id = setInterval(async () => {
+      if (running || cancelled) return;
+      running = true;
+      try {
+        const frame = captureFullFrame(video);
+        if (!frame) return;
+
+        const sig = frameSignature(frame);
+        if (sig !== null) {
+          const prev = frameSigRef.current;
+          if (prev && prev.sig === sig) {
+            setFrozenCapture(Date.now() - prev.since > FROZEN_FRAME_WARNING_MS);
+          } else {
+            frameSigRef.current = { sig, since: Date.now() };
+            setFrozenCapture(false);
+          }
+        }
+
+        const { recognizeText } = await import("@/lib/ocrEngine");
+        const text = await recognizeText(frame);
+        if (cancelled) return;
+        setLastPollAt(Date.now());
+        setLastOcrText(text);
+        const detected = matchDetectedReference(text, verses);
+        setLastParsedReference(detected?.reference ?? null);
+        const fired = detectorRef.current.feed(detected);
+        if (fired) {
+          const versionName = settings.versionName ?? importedNames[0] ?? "";
+          setLastDetection({ reference: fired.reference, at: Date.now() });
+          onVerseDetected(fired.reference, fired.text, versionName);
+        }
+      } finally {
+        running = false;
+      }
+    }, OCR_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [settings.enabled, settings.versionName, stream, verses, importedNames, onVerseDetected]);
+
+  const canEnable = Boolean(stream && verses && verses.length > 0);
+  const previewDataUrl = useMemo(() => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || !canvas.width) return null;
+    return canvas.toDataURL();
+    // previewTick is the only thing that changes without canvas identity
+    // changing, so it has to stay a dependency even though it's unused.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewTick]);
+
+  if (!available) {
+    return (
+      <div className="rounded-xl border border-white/10 bg-panel p-4">
+        <h3 className="mb-1 text-sm font-semibold text-white/80">Synchronisation WorshipTools</h3>
+        <p className="text-xs text-white/40">
+          Disponible uniquement dans l&apos;application de bureau VerseFlow (pas dans un navigateur).
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-panel p-4">
+      <button
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between text-left"
+      >
+        <h3 className="text-sm font-semibold text-white/80">Synchronisation WorshipTools</h3>
+        <span className="text-xs text-white/40">{expanded ? "Réduire ▲" : "Configurer ▼"}</span>
+      </button>
+
+      <div className="mt-2 flex items-center justify-between gap-2">
+        <label className="flex items-center gap-2 text-xs text-white/60">
+          <input
+            type="checkbox"
+            checked={settings.enabled}
+            disabled={!canEnable}
+            onChange={(e) => updateSettings({ enabled: e.target.checked })}
+          />
+          Projection automatique active
+        </label>
+        {lastDetection && (
+          <span className="text-xs text-white/40">Dernier verset : {lastDetection.reference}</span>
+        )}
+      </div>
+
+      {settings.enabled && stream && (
+        <p className="mt-1 text-[11px] text-white/30">
+          {lastPollAt
+            ? `Dernière lecture d'écran : il y a ${Math.max(0, Math.round((Date.now() - lastPollAt) / 1000))}s`
+            : "Lecture d'écran en cours…"}
+        </p>
+      )}
+
+      {!stream && settings.sourceName && (
+        <p className="mt-2 text-xs text-amber-300/80">
+          Capture non active pour « {settings.sourceName} ». Cliquez sur « Choisir une fenêtre » pour la reprendre.
+        </p>
+      )}
+      {frozenCapture && (
+        <p className="mt-2 text-xs text-amber-300/80">
+          ⚠️ L&apos;image capturée ne change plus depuis plusieurs secondes — problème connu de capture d&apos;écran
+          sur certains PC Windows. Essayez de resélectionner la source, ou signalez-le si ça persiste.
+        </p>
+      )}
+      {statusError && <p className="mt-2 text-xs text-red-400">{statusError}</p>}
+
+      {expanded && (
+        <div className="mt-3 space-y-3 rounded-lg border border-white/10 bg-ink p-3">
+          <p className="text-xs text-white/40">
+            Choisissez la fenêtre (ou l&apos;écran) où WorshipTools Presenter projette. Aucun cadrage n&apos;est
+            nécessaire : toute la diapositive est analysée automatiquement pour y repérer une référence biblique
+            (ex. « Jean 3:16 »).
+          </p>
+
+          <div>
+            <label className="mb-1 block text-xs text-white/50">Version à utiliser pour la correspondance</label>
+            <select
+              value={settings.versionName ?? importedNames[0] ?? ""}
+              onChange={(e) => updateSettings({ versionName: e.target.value })}
+              className="w-full rounded-lg border border-white/10 bg-panel px-3 py-2 text-sm outline-none focus:border-accent"
+            >
+              {importedNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            onClick={openPicker}
+            disabled={loadingSources}
+            className="w-full rounded-lg border border-white/15 px-3 py-2 text-xs text-white/80 hover:bg-white/5 disabled:opacity-40"
+          >
+            {loadingSources ? "Recherche des fenêtres…" : "Choisir une fenêtre ou un écran…"}
+          </button>
+
+          {sources && (
+            <div className="grid grid-cols-3 gap-2">
+              {sources.map((source) => (
+                <button
+                  key={source.id}
+                  onClick={() => chooseSource(source)}
+                  className={`rounded-lg border p-1 text-left hover:border-accent ${
+                    settings.sourceId === source.id ? "border-accent" : "border-white/10"
+                  }`}
+                >
+                  {source.thumbnailDataUrl && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={source.thumbnailDataUrl} alt="" className="mb-1 w-full rounded" />
+                  )}
+                  <span className="block truncate text-[11px] text-white/60">{source.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <video ref={videoRef} className="hidden" muted playsInline />
+
+          {stream && (
+            <div>
+              <p className="mb-1 text-xs text-white/50">Ce qui est actuellement capturé :</p>
+              <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/10 bg-black">
+                <canvas ref={previewCanvasRef} className="hidden" />
+                {previewDataUrl && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={previewDataUrl} alt="" className="absolute inset-0 h-full w-full" />
+                )}
+              </div>
+            </div>
+          )}
+
+          {settings.enabled && stream && (
+            <div className="rounded-lg border border-white/10 bg-panel p-2">
+              <p className="text-[11px] font-medium text-white/50">
+                Diagnostic — si rien ne se projette, regardez ici :
+              </p>
+              <p className="mt-1 text-[11px] text-white/40">
+                Référence reconnue :{" "}
+                {lastParsedReference ? (
+                  <span className="text-accent2">{lastParsedReference}</span>
+                ) : (
+                  <span className="text-amber-300/80">
+                    aucune {lastOcrText ? "(le texte OCR ne contient pas de référence reconnaissable)" : ""}
+                  </span>
+                )}
+              </p>
+              <p className="mt-1 text-[11px] text-white/30">Dernier texte lu par l&apos;OCR :</p>
+              <pre className="mt-0.5 max-h-20 overflow-y-auto whitespace-pre-wrap break-words rounded bg-ink p-1.5 text-[10px] text-white/50">
+                {lastOcrText || "(rien pour l'instant)"}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

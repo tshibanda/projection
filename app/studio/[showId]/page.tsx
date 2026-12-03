@@ -11,6 +11,7 @@ import { splitTextToFitDom } from "@/lib/domTextFit";
 import ProjectionCanvas from "@/components/ProjectionCanvas";
 import SlideList from "@/components/SlideList";
 import VerseSearch from "@/components/VerseSearch";
+import WorshipToolsSync from "@/components/WorshipToolsSync";
 import StylePanel from "@/components/StylePanel";
 import BackgroundPicker from "@/components/BackgroundPicker";
 
@@ -278,6 +279,14 @@ export default function StudioShowPage() {
     else if (activeIndex === target) setActiveIndex(index);
   };
 
+  const clearSlides = () => {
+    if (show.slides.length === 0) return;
+    if (!window.confirm("Vider tout le déroulé ? Cette action est irréversible.")) return;
+    persist({ ...show, slides: [] });
+    setActiveIndex(-1);
+    setBlackout(true);
+  };
+
   const setBackground = (background: BackgroundSource) => persist({ ...show, background });
 
   const handleVideoFile = async (file: File) => {
@@ -335,8 +344,17 @@ export default function StudioShowPage() {
         </header>
 
         <div className="grid grid-cols-12 gap-6">
-          <section className="col-span-12 lg:col-span-3">
-            <h2 className="mb-2 text-sm font-semibold text-white/60">Déroulé ({show.slides.length})</h2>
+          <section className="col-span-12 lg:col-span-3 lg:sticky lg:top-24 lg:max-h-[calc(100vh-7rem)] lg:overflow-y-auto lg:pr-1">
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white/60">Déroulé ({show.slides.length})</h2>
+              <button
+                onClick={clearSlides}
+                disabled={show.slides.length === 0}
+                className="text-xs font-medium text-red-400/80 hover:underline disabled:opacity-30 disabled:hover:no-underline"
+              >
+                Tout effacer
+              </button>
+            </div>
             <SlideList
               slides={show.slides}
               activeIndex={activeIndex}
@@ -419,7 +437,7 @@ export default function StudioShowPage() {
             </div>
           </section>
 
-          <section className="col-span-12 space-y-6 lg:col-span-3">
+          <section className="col-span-12 space-y-6 lg:col-span-3 lg:sticky lg:top-24 lg:max-h-[calc(100vh-7rem)] lg:overflow-y-auto lg:pr-1">
             <BackgroundPicker
               background={show.background}
               onVideoFile={handleVideoFile}
@@ -434,6 +452,7 @@ export default function StudioShowPage() {
               showImageControls={show.background.type === "imageFile" || show.background.type === "imageUrl"}
               isVideoBackground={show.background.type === "videoFile" || show.background.type === "videoUrl"}
             />
+            <WorshipToolsSync onVerseDetected={projectLive} />
           </section>
         </div>
       </div>
