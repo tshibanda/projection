@@ -17,10 +17,21 @@ async function getWorker() {
   if (!workerPromise) {
     workerPromise = (async () => {
       const { createWorker, OEM, PSM } = await import("tesseract.js");
+      // tesseract.js's worker script wraps workerPath in a Blob and
+      // loads it via importScripts() from inside that blob — resolving
+      // a root-relative path ("/tesseract/...") against a blob: URL's
+      // base throws "The URL '...' is invalid" on some Chromium builds
+      // (seen in the packaged Electron app, not during local dev/testing
+      // here, which is exactly why this slipped through). Using a fully
+      // qualified URL (with origin) sidesteps that resolution entirely,
+      // and workerBlobURL: false additionally skips the blob wrapping
+      // altogether as a second, independent safeguard.
+      const origin = typeof window !== "undefined" ? window.location.origin : "";
       const worker = await createWorker("fra", OEM.LSTM_ONLY, {
-        workerPath: "/tesseract/worker.min.js",
-        corePath: "/tesseract/",
-        langPath: "/tesseract/",
+        workerPath: `${origin}/tesseract/worker.min.js`,
+        corePath: `${origin}/tesseract/`,
+        langPath: `${origin}/tesseract/`,
+        workerBlobURL: false,
         gzip: true,
       });
       // The whole captured slide is scanned (no manual crop), which
