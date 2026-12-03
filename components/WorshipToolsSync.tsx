@@ -11,42 +11,35 @@ import { listImportedVersionNames, loadBibleVersion } from "@/lib/bibleDb";
 import { ImportedVerse } from "@/lib/bibleParse";
 import { matchDetectedReference, StableDetector } from "@/lib/worshipToolsSync";
 
-interface CropRect {
-  x: number; // percentages of the captured frame, 0-100
-  y: number;
-  w: number;
-  h: number;
-}
-
 interface PersistedSettings {
   sourceId: string | null;
   sourceName: string | null;
-  cropRect: CropRect;
   versionName: string | null;
   enabled: boolean;
 }
 
 const SETTINGS_KEY = "verseflow:worshiptools-sync";
-const DEFAULT_CROP: CropRect = { x: 15, y: 70, w: 70, h: 20 };
-const OCR_INTERVAL_MS = 1300;
+const OCR_INTERVAL_MS = 2000;
+// OCR accuracy/speed on a full slide doesn't improve past this; capturing
+// at the source's native resolution (often 1080p+) would only slow every
+// poll down for no benefit.
+const MAX_OCR_WIDTH = 1280;
 
 function loadSettings(): PersistedSettings {
-  if (typeof window === "undefined") {
-    return { sourceId: null, sourceName: null, cropRect: DEFAULT_CROP, versionName: null, enabled: false };
-  }
+  const fallback: PersistedSettings = { sourceId: null, sourceName: null, versionName: null, enabled: false };
+  if (typeof window === "undefined") return fallback;
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) throw new Error("none");
+    if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
     return {
       sourceId: parsed.sourceId ?? null,
       sourceName: parsed.sourceName ?? null,
-      cropRect: parsed.cropRect ?? DEFAULT_CROP,
       versionName: parsed.versionName ?? null,
       enabled: parsed.enabled ?? false,
     };
   } catch {
-    return { sourceId: null, sourceName: null, cropRect: DEFAULT_CROP, versionName: null, enabled: false };
+    return fallback;
   }
 }
 
@@ -54,26 +47,21 @@ function saveSettings(settings: PersistedSettings) {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 }
 
-// Grabs the current video frame, crops it to `rect` (percentages of the
-// full frame), and upscales small crops — the reference text is usually
-// only a few dozen pixels tall at native capture resolution, and OCR
-// accuracy drops sharply below roughly 200px of text height.
-function captureCroppedFrame(video: HTMLVideoElement, rect: CropRect): HTMLCanvasElement | null {
+// Grabs the whole current video frame — no cropping, so there's nothing
+// to set up by hand. Downscaled to a fixed max width so OCR'ing a full
+// 1080p+ capture every couple of seconds stays fast regardless of the
+// source's native resolution.
+function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) return null;
-  const sx = (rect.x / 100) * vw;
-  const sy = (rect.y / 100) * vh;
-  const sw = (rect.w / 100) * vw;
-  const sh = (rect.h / 100) * vh;
-  if (sw <= 0 || sh <= 0) return null;
-  const scale = Math.max(1, 220 / sh);
+  const scale = Math.min(1, MAX_OCR_WIDTH / vw);
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(sw * scale);
-  canvas.height = Math.round(sh * scale);
+  canvas.width = Math.round(vw * scale);
+  canvas.height = Math.round(vh * scale);
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
 
@@ -94,6 +82,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [lastDetection, setLastDetection] = useState<{ reference: string; at: number } | null>(null);
+  const [lastPollAt, setLastPollAt] = useState<number | null>(null);
   const [previewTick, setPreviewTick] = useState(0);
 
   const [importedNames, setImportedNames] = useState<string[]>([]);
@@ -102,10 +91,6 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const videoRef = useRef<HTMLVideoElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const detectorRef = useRef(new StableDetector(2));
-  const dragRef = useRef<{ mode: "move" | "resize"; startX: number; startY: number; startRect: CropRect } | null>(
-    null
-  );
-  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setAvailable(isCaptureAvailable());
@@ -176,7 +161,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   };
 
   // Attach/detach the chosen stream to the hidden <video> element used
-  // both for the crop-rectangle preview and for the OCR polling loop.
+  // both for the live preview thumbnail and the OCR polling loop.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -184,10 +169,10 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
     if (stream) video.play().catch(() => {});
   }, [stream]);
 
-  // Setup-mode preview: redraw the full frame every second so the crop
-  // rectangle can be positioned against something that's actually on
-  // screen right now, without running this (slightly wasteful) draw loop
-  // once the panel is collapsed.
+  // Setup-mode preview only: redraw the full frame every second so the
+  // user can see what's actually being captured, without running this
+  // (slightly wasteful) draw loop once the panel is collapsed. Purely
+  // informational now — there's no rectangle to position against it.
   useEffect(() => {
     if (!expanded || !stream) return;
     const video = videoRef.current;
@@ -203,11 +188,12 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
     return () => clearInterval(id);
   }, [expanded, stream]);
 
-  // The actual sync loop: OCR the cropped region, resolve it to a verse,
-  // and fire onVerseDetected once a *new* reference reads stable twice in
-  // a row. Runs whenever a stream is attached and the user has enabled
-  // sync — independent of whether the setup panel is expanded, since the
-  // whole point is to keep working unattended through a service.
+  // The actual sync loop: OCR the whole captured frame, resolve any
+  // recognized reference to a verse, and fire onVerseDetected once a
+  // *new* reference reads stable twice in a row. Runs whenever a stream
+  // is attached and the user has enabled sync — independent of whether
+  // the setup panel is expanded, since the whole point is to keep
+  // working unattended through a service.
   useEffect(() => {
     if (!settings.enabled || !stream || !verses || verses.length === 0) return;
     const video = videoRef.current;
@@ -218,13 +204,15 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       if (running || cancelled) return;
       running = true;
       try {
-        const frame = captureCroppedFrame(video, settings.cropRect);
+        const frame = captureFullFrame(video);
         if (!frame) return;
         const { recognizeText } = await import("@/lib/ocrEngine");
         const text = await recognizeText(frame);
+        if (cancelled) return;
+        setLastPollAt(Date.now());
         const detected = matchDetectedReference(text, verses);
         const fired = detectorRef.current.feed(detected);
-        if (fired && !cancelled) {
+        if (fired) {
           const versionName = settings.versionName ?? importedNames[0] ?? "";
           setLastDetection({ reference: fired.reference, at: Date.now() });
           onVerseDetected(fired.reference, fired.text, versionName);
@@ -237,48 +225,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       cancelled = true;
       clearInterval(id);
     };
-  }, [settings.enabled, settings.cropRect, settings.versionName, stream, verses, importedNames, onVerseDetected]);
-
-  // Drag-to-move / drag-to-resize for the crop rectangle, in percentages
-  // of the preview container so the same rect maps 1:1 onto the actual
-  // capture frame regardless of its native resolution.
-  const onRectPointerDown = (mode: "move" | "resize") => (e: React.PointerEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, startRect: settings.cropRect };
-    const container = containerRef.current;
-    if (!container) return;
-    const bounds = container.getBoundingClientRect();
-
-    const onMove = (ev: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag) return;
-      const dxPct = ((ev.clientX - drag.startX) / bounds.width) * 100;
-      const dyPct = ((ev.clientY - drag.startY) / bounds.height) * 100;
-      let next = drag.startRect;
-      if (drag.mode === "move") {
-        next = {
-          ...drag.startRect,
-          x: Math.min(100 - drag.startRect.w, Math.max(0, drag.startRect.x + dxPct)),
-          y: Math.min(100 - drag.startRect.h, Math.max(0, drag.startRect.y + dyPct)),
-        };
-      } else {
-        next = {
-          ...drag.startRect,
-          w: Math.min(100 - drag.startRect.x, Math.max(5, drag.startRect.w + dxPct)),
-          h: Math.min(100 - drag.startRect.y, Math.max(5, drag.startRect.h + dyPct)),
-        };
-      }
-      updateSettings({ cropRect: next });
-    };
-    const onUp = () => {
-      dragRef.current = null;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  };
+  }, [settings.enabled, settings.versionName, stream, verses, importedNames, onVerseDetected]);
 
   const canEnable = Boolean(stream && verses && verses.length > 0);
   const previewDataUrl = useMemo(() => {
@@ -322,11 +269,17 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           Projection automatique active
         </label>
         {lastDetection && (
-          <span className="text-xs text-white/40">
-            Dernier verset : {lastDetection.reference}
-          </span>
+          <span className="text-xs text-white/40">Dernier verset : {lastDetection.reference}</span>
         )}
       </div>
+
+      {settings.enabled && stream && (
+        <p className="mt-1 text-[11px] text-white/30">
+          {lastPollAt
+            ? `Dernière lecture d'écran : il y a ${Math.max(0, Math.round((Date.now() - lastPollAt) / 1000))}s`
+            : "Lecture d'écran en cours…"}
+        </p>
+      )}
 
       {!stream && settings.sourceName && (
         <p className="mt-2 text-xs text-amber-300/80">
@@ -338,9 +291,9 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       {expanded && (
         <div className="mt-3 space-y-3 rounded-lg border border-white/10 bg-ink p-3">
           <p className="text-xs text-white/40">
-            Choisissez la fenêtre (ou l&apos;écran) où WorshipTools Presenter projette, puis dessinez un
-            rectangle autour de la référence biblique (ex. « Jean 3:16 ») affichée sur la diapositive — le texte
-            du verset lui-même n&apos;a pas besoin d&apos;être dans le cadre.
+            Choisissez la fenêtre (ou l&apos;écran) où WorshipTools Presenter projette. Aucun cadrage n&apos;est
+            nécessaire : toute la diapositive est analysée automatiquement pour y repérer une référence biblique
+            (ex. « Jean 3:16 »).
           </p>
 
           <div>
@@ -390,33 +343,13 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
 
           {stream && (
             <div>
-              <p className="mb-1 text-xs text-white/50">
-                Faites glisser le rectangle pour l&apos;ajuster sur la référence.
-              </p>
-              <div
-                ref={containerRef}
-                className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/10 bg-black"
-              >
+              <p className="mb-1 text-xs text-white/50">Ce qui est actuellement capturé :</p>
+              <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/10 bg-black">
                 <canvas ref={previewCanvasRef} className="hidden" />
                 {previewDataUrl && (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img src={previewDataUrl} alt="" className="absolute inset-0 h-full w-full" />
                 )}
-                <div
-                  onPointerDown={onRectPointerDown("move")}
-                  className="absolute cursor-move border-2 border-accent2 bg-accent2/10"
-                  style={{
-                    left: `${settings.cropRect.x}%`,
-                    top: `${settings.cropRect.y}%`,
-                    width: `${settings.cropRect.w}%`,
-                    height: `${settings.cropRect.h}%`,
-                  }}
-                >
-                  <div
-                    onPointerDown={onRectPointerDown("resize")}
-                    className="absolute bottom-0 right-0 h-3 w-3 cursor-nwse-resize bg-accent2"
-                  />
-                </div>
               </div>
             </div>
           )}

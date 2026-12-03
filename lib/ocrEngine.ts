@@ -23,18 +23,20 @@ async function getWorker() {
         langPath: "/tesseract/",
         gzip: true,
       });
-      // The capture crop is meant to contain just the reference ("Jean
-      // 3:16"), i.e. one short line — telling Tesseract that up front
-      // measurably improves both speed and accuracy over general-purpose
-      // page segmentation.
-      await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE });
+      // The whole captured slide is scanned (no manual crop), which
+      // typically has a handful of separate text blocks — title,
+      // reference, verse body — scattered over an image/video
+      // background rather than forming one coherent page, so "sparse
+      // text" segmentation finds them far more reliably than the
+      // page/column-oriented default.
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
       return worker;
     })();
   }
   return workerPromise;
 }
 
-// Recognizes text from a canvas (the cropped capture region). Returns ""
+// Recognizes text from a canvas (the full captured frame). Returns ""
 // rather than throwing on a transient OCR failure, since the caller polls
 // repeatedly anyway and a single bad read should never surface as an
 // error to the user.
