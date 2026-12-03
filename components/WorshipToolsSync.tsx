@@ -65,6 +65,31 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
   return canvas;
 }
 
+// Every capture seen so far renders the reference (e.g. "Jean 1:12
+// (LSG)") noticeably smaller than the verse body above or below it —
+// fine print next to big bold text. Downscaling the whole frame for
+// speed shrinks that already-small text past the point OCR can read it
+// reliably, even though the (much larger) verse body still comes through
+// fine. Rather than ask the user to mark where it is, this re-reads just
+// the top portion of the frame — where it's consistently been in every
+// capture — at a sharply upscaled size, as a second pass only run when
+// the full-frame pass didn't already find a reference.
+function captureTopStrip(video: HTMLVideoElement): HTMLCanvasElement | null {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const stripHeight = Math.round(vh * 0.22);
+  if (stripHeight <= 0) return null;
+  const scale = Math.max(1, 280 / stripHeight);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(vw * scale);
+  canvas.height = Math.round(stripHeight * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, vw, stripHeight, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
 // Cheap "is this literally the same frame as last time" signature — not a
 // real hash, just a sum over a tiny downsampled grid, enough to catch the
 // known Windows bug where screen/window capture gets stuck silently
@@ -256,9 +281,31 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           return;
         }
         if (cancelled) return;
+
+        let detected = matchDetectedReference(text, verses);
+        if (!detected) {
+          // The reference is consistently smaller text than the verse
+          // body, so it can be unreadable in the downscaled full frame
+          // even when the body OCR'd fine — re-read just the top strip,
+          // upscaled, before giving up on this poll.
+          const topStrip = captureTopStrip(video);
+          if (topStrip) {
+            try {
+              const topText = await recognizeText(topStrip);
+              if (cancelled) return;
+              detected = matchDetectedReference(topText, verses);
+              text = text ? `${text}\n---\n${topText}` : topText;
+            } catch {
+              // The full-frame pass above already succeeded (or this
+              // poll would have returned already), so a failure here
+              // just means no second chance this round — not worth
+              // surfacing as an error.
+            }
+          }
+        }
+
         setLastPollAt(Date.now());
         setLastOcrText(text);
-        const detected = matchDetectedReference(text, verses);
         setLastParsedReference(detected?.reference ?? null);
         const fired = detectorRef.current.feed(detected);
         if (fired) {
