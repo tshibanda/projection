@@ -65,6 +65,25 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
   return canvas;
 }
 
+// Cheap "is this literally the same frame as last time" signature — not a
+// real hash, just a sum over a tiny downsampled grid, enough to catch the
+// known Windows bug where screen/window capture gets stuck silently
+// replaying one stale frame (Chromium's WGC capturer failing to deliver
+// new ones). Good enough to flag that, not meant for anything stricter.
+function frameSignature(canvas: HTMLCanvasElement): number | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const w = Math.min(16, canvas.width);
+  const h = Math.min(16, canvas.height);
+  if (w <= 0 || h <= 0) return null;
+  const { data } = ctx.getImageData(0, 0, w, h);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum = (sum + data[i]) | 0;
+  return sum;
+}
+
+const FROZEN_FRAME_WARNING_MS = 6000;
+
 export interface WorshipToolsSyncProps {
   // Fired once a reference has been read back-to-back and resolved
   // against the selected Bible version — the parent re-uses its existing
@@ -83,6 +102,9 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const [statusError, setStatusError] = useState<string | null>(null);
   const [lastDetection, setLastDetection] = useState<{ reference: string; at: number } | null>(null);
   const [lastPollAt, setLastPollAt] = useState<number | null>(null);
+  const [lastOcrText, setLastOcrText] = useState<string>("");
+  const [lastParsedReference, setLastParsedReference] = useState<string | null>(null);
+  const [frozenCapture, setFrozenCapture] = useState(false);
   const [previewTick, setPreviewTick] = useState(0);
 
   const [importedNames, setImportedNames] = useState<string[]>([]);
@@ -91,6 +113,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const videoRef = useRef<HTMLVideoElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const detectorRef = useRef(new StableDetector(2));
+  const frameSigRef = useRef<{ sig: number; since: number } | null>(null);
 
   useEffect(() => {
     setAvailable(isCaptureAvailable());
@@ -155,6 +178,8 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       setStream(media);
       updateSettings({ sourceId: source.id, sourceName: source.name });
       detectorRef.current.reset();
+      frameSigRef.current = null;
+      setFrozenCapture(false);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : "Échec de la capture de cette source.");
     }
@@ -206,11 +231,25 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       try {
         const frame = captureFullFrame(video);
         if (!frame) return;
+
+        const sig = frameSignature(frame);
+        if (sig !== null) {
+          const prev = frameSigRef.current;
+          if (prev && prev.sig === sig) {
+            setFrozenCapture(Date.now() - prev.since > FROZEN_FRAME_WARNING_MS);
+          } else {
+            frameSigRef.current = { sig, since: Date.now() };
+            setFrozenCapture(false);
+          }
+        }
+
         const { recognizeText } = await import("@/lib/ocrEngine");
         const text = await recognizeText(frame);
         if (cancelled) return;
         setLastPollAt(Date.now());
+        setLastOcrText(text);
         const detected = matchDetectedReference(text, verses);
+        setLastParsedReference(detected?.reference ?? null);
         const fired = detectorRef.current.feed(detected);
         if (fired) {
           const versionName = settings.versionName ?? importedNames[0] ?? "";
@@ -286,6 +325,12 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           Capture non active pour « {settings.sourceName} ». Cliquez sur « Choisir une fenêtre » pour la reprendre.
         </p>
       )}
+      {frozenCapture && (
+        <p className="mt-2 text-xs text-amber-300/80">
+          ⚠️ L&apos;image capturée ne change plus depuis plusieurs secondes — problème connu de capture d&apos;écran
+          sur certains PC Windows. Essayez de resélectionner la source, ou signalez-le si ça persiste.
+        </p>
+      )}
       {statusError && <p className="mt-2 text-xs text-red-400">{statusError}</p>}
 
       {expanded && (
@@ -351,6 +396,28 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
                   <img src={previewDataUrl} alt="" className="absolute inset-0 h-full w-full" />
                 )}
               </div>
+            </div>
+          )}
+
+          {settings.enabled && stream && (
+            <div className="rounded-lg border border-white/10 bg-panel p-2">
+              <p className="text-[11px] font-medium text-white/50">
+                Diagnostic — si rien ne se projette, regardez ici :
+              </p>
+              <p className="mt-1 text-[11px] text-white/40">
+                Référence reconnue :{" "}
+                {lastParsedReference ? (
+                  <span className="text-accent2">{lastParsedReference}</span>
+                ) : (
+                  <span className="text-amber-300/80">
+                    aucune {lastOcrText ? "(le texte OCR ne contient pas de référence reconnaissable)" : ""}
+                  </span>
+                )}
+              </p>
+              <p className="mt-1 text-[11px] text-white/30">Dernier texte lu par l&apos;OCR :</p>
+              <pre className="mt-0.5 max-h-20 overflow-y-auto whitespace-pre-wrap break-words rounded bg-ink p-1.5 text-[10px] text-white/50">
+                {lastOcrText || "(rien pour l'instant)"}
+              </pre>
             </div>
           )}
         </div>

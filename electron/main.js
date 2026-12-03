@@ -3,6 +3,23 @@ const path = require("path");
 const http = require("http");
 const fs = require("fs");
 
+// Must be set before the app is ready / the GPU process starts. On some
+// Windows machines (seen on hybrid-GPU laptops), Chromium's Windows
+// Graphics Capture (WGC) backend for desktopCapturer/getDisplayMedia
+// fails to ever produce a fresh frame — it logs a flood of
+// "wgc_capture_session.cc ProcessFrame failed, using existing frame" and
+// WorshipToolsSync's capture silently never updates, since it keeps
+// reading the same stale frame. CalculateNativeWinOcclusion has also
+// been linked to capture/render stalls on Windows in unrelated Electron
+// apps. Disabling unknown feature names is a harmless no-op on Chromium
+// versions where they don't exist, so this is safe to always pass.
+if (process.platform === "win32") {
+  app.commandLine.appendSwitch(
+    "disable-features",
+    "CalculateNativeWinOcclusion,AllowWgcScreenCapturer,AllowWgcWindowCapturer"
+  );
+}
+
 const PORT = 4173;
 const LIVE_ASPECT_RATIO = 16 / 9;
 // Larger on Windows, where the live window is captured directly (Window
