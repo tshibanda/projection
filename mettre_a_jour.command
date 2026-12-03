@@ -7,6 +7,10 @@ echo "  VerseFlow - Mise a jour locale"
 echo "============================================"
 echo
 
+echo "Fermeture de VerseFlow s'il est actuellement ouvert..."
+pkill -x VerseFlow 2>/dev/null || true
+sleep 1
+
 if ! command -v git >/dev/null 2>&1; then
   echo "[ERREUR] Git n'est pas installe."
   echo "Ouvrez un Terminal et lancez : xcode-select --install"

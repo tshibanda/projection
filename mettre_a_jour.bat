@@ -11,6 +11,10 @@ echo   VerseFlow - Mise a jour locale
 echo ============================================
 echo.
 
+echo Fermeture de VerseFlow s'il est actuellement ouvert...
+taskkill /F /IM VerseFlow.exe /T >nul 2>nul
+timeout /t 2 /nobreak >nul
+
 where git >nul 2>nul
 if errorlevel 1 (
   echo [ERREUR] Git n'est pas installe ou n'est pas dans le PATH.
@@ -92,7 +96,25 @@ if errorlevel 1 (
 )
 
 echo Extraction complete du .zip dans %INSTALLDIR%...
-if exist "%INSTALLDIR%" rmdir /s /q "%INSTALLDIR%"
+if exist "%INSTALLDIR%" (
+  rmdir /s /q "%INSTALLDIR%" 2>nul
+  if exist "%INSTALLDIR%" (
+    REM VerseFlow.exe peut garder ses propres fichiers verrouilles un
+    REM instant apres avoir ete ferme (antivirus, etc.) : on retente
+    REM quelques fois avant d'abandonner avec un message utile.
+    taskkill /F /IM VerseFlow.exe /T >nul 2>nul
+    timeout /t 3 /nobreak >nul
+    rmdir /s /q "%INSTALLDIR%" 2>nul
+  )
+  if exist "%INSTALLDIR%" (
+    echo [ERREUR] Impossible de remplacer %INSTALLDIR% : VerseFlow semble encore ouvert.
+    echo Fermez completement VerseFlow ^(verifiez aussi le Gestionnaire des taches^)
+    echo puis relancez ce script.
+    echo.
+    pause
+    exit /b 1
+  )
+)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '%ZIPFILE%' -DestinationPath '%INSTALLDIR%' -Force"
 if errorlevel 1 (
   echo [ERREUR] L'extraction du .zip a echoue.
