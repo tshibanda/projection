@@ -1,0 +1,8 @@
+# Make sure these are never touched by line-ending conversion on any
+# platform (notably Windows, where core.autocrlf can otherwise rewrite
+# bytes in files Git fails to auto-detect as binary) — a single flipped
+# byte in the Tesseract WASM core or traineddata silently breaks OCR.
+*.wasm binary
+*.gz binary
+*.traineddata binary
+public/tesseract/** binary

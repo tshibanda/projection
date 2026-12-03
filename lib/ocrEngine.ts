@@ -31,24 +31,27 @@ async function getWorker() {
       // page/column-oriented default.
       await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
       return worker;
-    })();
+    })().catch((err) => {
+      // Don't let a failed init (e.g. one of the /tesseract/* files
+      // missing or failing to load) get cached forever — without this,
+      // every single future call would keep awaiting this same rejected
+      // promise and silently keep returning no text, with no way to
+      // recover short of restarting the app.
+      workerPromise = null;
+      throw err;
+    });
   }
   return workerPromise;
 }
 
-// Recognizes text from a canvas (the full captured frame). Returns ""
-// rather than throwing on a transient OCR failure, since the caller polls
-// repeatedly anyway and a single bad read should never surface as an
-// error to the user.
+// Recognizes text from a canvas (the full captured frame). Lets failures
+// propagate — the caller polls repeatedly anyway, and needs to know when
+// a read actually failed (vs. genuinely found no text) to surface it
+// instead of silently doing nothing forever.
 export async function recognizeText(source: HTMLCanvasElement): Promise<string> {
-  try {
-    const worker = await getWorker();
-    const { data } = await worker.recognize(source);
-    return data.text ?? "";
-  } catch (err) {
-    console.error("OCR read failed:", err);
-    return "";
-  }
+  const worker = await getWorker();
+  const { data } = await worker.recognize(source);
+  return data.text ?? "";
 }
 
 export async function terminateOcrEngine(): Promise<void> {

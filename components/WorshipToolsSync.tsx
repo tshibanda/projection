@@ -104,6 +104,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const [lastPollAt, setLastPollAt] = useState<number | null>(null);
   const [lastOcrText, setLastOcrText] = useState<string>("");
   const [lastParsedReference, setLastParsedReference] = useState<string | null>(null);
+  const [ocrError, setOcrError] = useState<string | null>(null);
   const [frozenCapture, setFrozenCapture] = useState(false);
   const [previewTick, setPreviewTick] = useState(0);
 
@@ -244,7 +245,16 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
         }
 
         const { recognizeText } = await import("@/lib/ocrEngine");
-        const text = await recognizeText(frame);
+        let text: string;
+        try {
+          text = await recognizeText(frame);
+          setOcrError(null);
+        } catch (err) {
+          if (cancelled) return;
+          setOcrError(err instanceof Error ? err.message : String(err));
+          setLastPollAt(Date.now());
+          return;
+        }
         if (cancelled) return;
         setLastPollAt(Date.now());
         setLastOcrText(text);
@@ -404,6 +414,11 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
               <p className="text-[11px] font-medium text-white/50">
                 Diagnostic — si rien ne se projette, regardez ici :
               </p>
+              {ocrError && (
+                <p className="mt-1 text-[11px] text-red-400">
+                  Erreur de lecture OCR : {ocrError}
+                </p>
+              )}
               <p className="mt-1 text-[11px] text-white/40">
                 Référence reconnue :{" "}
                 {lastParsedReference ? (
