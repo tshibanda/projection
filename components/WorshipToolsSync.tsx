@@ -8,8 +8,8 @@ import {
   setElectronCaptureSource,
 } from "@/lib/electronBridge";
 import { listImportedVersionNames, loadBibleVersion } from "@/lib/bibleDb";
-import { ImportedVerse } from "@/lib/bibleParse";
-import { matchDetectedReference, StableDetector } from "@/lib/worshipToolsSync";
+import { ImportedVerse, extractBookNames } from "@/lib/bibleParse";
+import { parseOcrReference, resolveReference, matchVersionLabel, StableDetector } from "@/lib/worshipToolsSync";
 
 interface PersistedSettings {
   sourceId: string | null;
@@ -73,19 +73,27 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
 // fine. Rather than ask the user to mark where it is, this re-reads just
 // the top portion of the frame — where it's consistently been in every
 // capture — at a sharply upscaled size, as a second pass only run when
-// the full-frame pass didn't already find a reference.
+// the full-frame pass didn't already find a reference. Upscaled to 420px
+// (up from an initial 280px): measured directly against a synthetic slide
+// reproducing the real layout, this alone was what fixed single-digit
+// misreads (e.g. "5" vs "8") — a separate contrast/gamma preprocessing
+// pass was also tried and measurably made Tesseract's LSTM engine *worse*
+// at reading the same text, so it was dropped rather than shipped on
+// theory alone.
 function captureTopStrip(video: HTMLVideoElement): HTMLCanvasElement | null {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) return null;
   const stripHeight = Math.round(vh * 0.22);
   if (stripHeight <= 0) return null;
-  const scale = Math.max(1, 280 / stripHeight);
+  const scale = Math.max(1, 420 / stripHeight);
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(vw * scale);
   canvas.height = Math.round(stripHeight * scale);
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(video, 0, 0, vw, stripHeight, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
@@ -129,6 +137,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const [lastPollAt, setLastPollAt] = useState<number | null>(null);
   const [lastOcrText, setLastOcrText] = useState<string>("");
   const [lastParsedReference, setLastParsedReference] = useState<string | null>(null);
+  const [detectedVersionLabel, setDetectedVersionLabel] = useState<string | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [frozenCapture, setFrozenCapture] = useState(false);
   const [previewTick, setPreviewTick] = useState(0);
@@ -140,6 +149,10 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const detectorRef = useRef(new StableDetector(2));
   const frameSigRef = useRef<{ sig: number; since: number } | null>(null);
+  // Other imported versions get loaded lazily and cached here the first
+  // time WorshipTools is seen displaying them, so switching translations
+  // mid-service doesn't mean reloading one from disk on every single poll.
+  const versionVersesCacheRef = useRef<Map<string, ImportedVerse[]>>(new Map());
 
   useEffect(() => {
     setAvailable(isCaptureAvailable());
@@ -154,12 +167,26 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
     }
     let cancelled = false;
     loadBibleVersion(name).then((v) => {
-      if (!cancelled) setVerses(v ?? []);
+      if (cancelled) return;
+      const loaded = v ?? [];
+      setVerses(loaded);
+      versionVersesCacheRef.current.set(name, loaded);
     });
     return () => {
       cancelled = true;
     };
   }, [settings.versionName, importedNames]);
+
+  // Loads (and caches) a specific imported version's verses on demand —
+  // used when the OCR'd "(VERSION)" label matches an imported version
+  // other than the one currently selected in the dropdown.
+  const getVersesForVersionName = useCallback(async (name: string): Promise<ImportedVerse[] | null> => {
+    const cache = versionVersesCacheRef.current;
+    if (cache.has(name)) return cache.get(name)!;
+    const loaded = await loadBibleVersion(name);
+    if (loaded) cache.set(name, loaded);
+    return loaded ?? null;
+  }, []);
 
   const updateSettings = useCallback((patch: Partial<PersistedSettings>) => {
     setSettings((prev) => {
@@ -282,8 +309,34 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
         }
         if (cancelled) return;
 
-        let detected = matchDetectedReference(text, verses);
-        if (!detected) {
+        // Parses one OCR read and resolves it against whichever version
+        // its "(VERSION)" label points to (if that label matches one of
+        // the user's imported versions), falling back to the dropdown's
+        // selected version otherwise.
+        const defaultVersionName = settings.versionName ?? importedNames[0] ?? "";
+        const tryResolve = async (candidateText: string) => {
+          const bookNames = extractBookNames(verses);
+          const parsed = parseOcrReference(candidateText, bookNames);
+          if (!parsed) {
+            return { detected: null as ReturnType<typeof resolveReference>, versionLabel: null as string | null, versionUsed: defaultVersionName };
+          }
+          let targetVerses = verses;
+          let versionUsed = defaultVersionName;
+          if (parsed.versionLabel) {
+            const matchedName = matchVersionLabel(parsed.versionLabel, importedNames);
+            if (matchedName && matchedName !== versionUsed) {
+              const altVerses = await getVersesForVersionName(matchedName);
+              if (altVerses && altVerses.length > 0) {
+                targetVerses = altVerses;
+                versionUsed = matchedName;
+              }
+            }
+          }
+          return { detected: resolveReference(parsed, targetVerses), versionLabel: parsed.versionLabel, versionUsed };
+        };
+
+        let result = await tryResolve(text);
+        if (!result.detected) {
           // The reference is consistently smaller text than the verse
           // body, so it can be unreadable in the downscaled full frame
           // even when the body OCR'd fine — re-read just the top strip,
@@ -293,8 +346,12 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
             try {
               const topText = await recognizeText(topStrip);
               if (cancelled) return;
-              detected = matchDetectedReference(topText, verses);
               text = text ? `${text}\n---\n${topText}` : topText;
+              const topResult = await tryResolve(topText);
+              if (topResult.detected) result = topResult;
+              else if (!result.versionLabel && topResult.versionLabel) {
+                result = { ...result, versionLabel: topResult.versionLabel };
+              }
             } catch {
               // The full-frame pass above already succeeded (or this
               // poll would have returned already), so a failure here
@@ -306,12 +363,12 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
 
         setLastPollAt(Date.now());
         setLastOcrText(text);
-        setLastParsedReference(detected?.reference ?? null);
-        const fired = detectorRef.current.feed(detected);
+        setLastParsedReference(result.detected?.reference ?? null);
+        setDetectedVersionLabel(result.versionLabel);
+        const fired = detectorRef.current.feed(result.detected);
         if (fired) {
-          const versionName = settings.versionName ?? importedNames[0] ?? "";
           setLastDetection({ reference: fired.reference, at: Date.now() });
-          onVerseDetected(fired.reference, fired.text, versionName);
+          onVerseDetected(fired.reference, fired.text, result.versionUsed);
         }
       } finally {
         running = false;
@@ -474,6 +531,14 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
                   <span className="text-amber-300/80">
                     aucune {lastOcrText ? "(le texte OCR ne contient pas de référence reconnaissable)" : ""}
                   </span>
+                )}
+              </p>
+              <p className="mt-1 text-[11px] text-white/40">
+                Version détectée :{" "}
+                {detectedVersionLabel ? (
+                  <span className="text-accent2">{detectedVersionLabel}</span>
+                ) : (
+                  <span className="text-white/30">aucune</span>
                 )}
               </p>
               <p className="mt-1 text-[11px] text-white/30">Dernier texte lu par l&apos;OCR :</p>
