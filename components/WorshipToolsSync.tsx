@@ -73,18 +73,23 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
 // fine. Rather than ask the user to mark where it is, this re-reads just
 // the top portion of the frame — where it's consistently been in every
 // capture — at a sharply upscaled size, as a second pass only run when
-// the full-frame pass didn't already find a reference. Upscaled to 420px
-// (up from an initial 280px): measured directly against a synthetic slide
-// reproducing the real layout, this alone was what fixed single-digit
-// misreads (e.g. "5" vs "8") — a separate contrast/gamma preprocessing
-// pass was also tried and measurably made Tesseract's LSTM engine *worse*
-// at reading the same text, so it was dropped rather than shipped on
-// theory alone.
-function captureTopStrip(video: HTMLVideoElement): HTMLCanvasElement | null {
+// the full-frame pass didn't already find a reference.
+//
+// `fraction` controls how much of the frame's height that strip covers.
+// Confirmed directly (synthetic slide with the reference positioned
+// lower than an earlier, shorter strip covered): cropping even slightly
+// too short clips the reference line vertically and produces exactly
+// the kind of unreadable fragments reported ("Proverb" / "I" / "SG)"
+// instead of "Proverbes 18:21 (LSG)") — the fix was a taller strip, not
+// better OCR tuning. A fixed contrast/gamma preprocessing pass was also
+// tried and measurably made Tesseract's LSTM engine *worse* at reading
+// otherwise-clear text, so it was dropped rather than shipped on theory
+// alone.
+function captureTopStrip(video: HTMLVideoElement, fraction = 0.35): HTMLCanvasElement | null {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) return null;
-  const stripHeight = Math.round(vh * 0.22);
+  const stripHeight = Math.round(vh * fraction);
   if (stripHeight <= 0) return null;
   const scale = Math.max(1, 420 / stripHeight);
   const canvas = document.createElement("canvas");
@@ -350,7 +355,11 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           for (let attempt = 0; attempt < 6 && !result.detected; attempt++) {
             if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
             if (cancelled) return;
-            const topStrip = captureTopStrip(video);
+            // Escalate how tall a strip gets captured on later attempts,
+            // in case this particular theme places the reference lower
+            // than the default 35% already covers.
+            const stripFraction = attempt < 3 ? 0.35 : 0.5;
+            const topStrip = captureTopStrip(video, stripFraction);
             if (!topStrip) break;
             try {
               const topText = await recognizeText(topStrip);
