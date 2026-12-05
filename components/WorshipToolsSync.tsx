@@ -340,14 +340,15 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           // The reference is consistently smaller text than the verse
           // body, so it can be unreadable in the downscaled full frame
           // even when the body OCR'd fine — re-read just the top strip,
-          // upscaled, before giving up on this poll. Tried a few times a
-          // beat apart: when the background behind the text is a video
-          // rather than a still image, whatever happens to be directly
-          // behind the reference changes from frame to frame, so a read
-          // that fails against one frame's background often succeeds a
-          // moment later against a different one.
-          for (let attempt = 0; attempt < 3 && !result.detected; attempt++) {
-            if (attempt > 0) await new Promise((r) => setTimeout(r, 350));
+          // upscaled, before giving up on this poll. Tried several times
+          // a beat apart: switching the background video in WorshipTools
+          // can leave the captured frame showing a stale/blended mix of
+          // the old and new background for a second or more (a
+          // compositor-level glitch, not an OCR problem), and spacing
+          // retries out over ~2 seconds gives it time to settle rather
+          // than just catching the same bad frame five times in a row.
+          for (let attempt = 0; attempt < 6 && !result.detected; attempt++) {
+            if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
             if (cancelled) return;
             const topStrip = captureTopStrip(video);
             if (!topStrip) break;
