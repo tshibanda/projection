@@ -428,6 +428,9 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
         <h3 className="text-sm font-semibold text-white/80">Synchronisation WorshipTools</h3>
         <span className="text-xs text-white/40">{expanded ? "Réduire ▲" : "Configurer ▼"}</span>
       </button>
+      <p className="mt-0.5 text-[10px] text-white/20">
+        build {process.env.NEXT_PUBLIC_BUILD_COMMIT ?? "inconnu"}
+      </p>
 
       <div className="mt-2 flex items-center justify-between gap-2">
         <label className="flex items-center gap-2 text-xs text-white/60">
