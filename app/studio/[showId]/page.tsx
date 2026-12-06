@@ -452,7 +452,7 @@ export default function StudioShowPage() {
               showImageControls={show.background.type === "imageFile" || show.background.type === "imageUrl"}
               isVideoBackground={show.background.type === "videoFile" || show.background.type === "videoUrl"}
             />
-            <WorshipToolsSync onVerseDetected={projectLive} />
+            <WorshipToolsSync onVerseDetected={projectLive} onNoReferenceDetected={() => setBlackout(true)} />
           </section>
         </div>
       </div>

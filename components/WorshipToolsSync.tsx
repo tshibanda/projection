@@ -10,6 +10,7 @@ import {
 import { listImportedVersionNames, loadBibleVersion } from "@/lib/bibleDb";
 import { ImportedVerse, extractBookNames } from "@/lib/bibleParse";
 import { parseOcrReference, resolveReference, matchVersionLabel, StableDetector } from "@/lib/worshipToolsSync";
+import type { OcrLine } from "@/lib/ocrEngine";
 
 interface PersistedSettings {
   sourceId: string | null;
@@ -65,41 +66,81 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
   return canvas;
 }
 
-// Every capture seen so far renders the reference (e.g. "Jean 1:12
-// (LSG)") noticeably smaller than the verse body above or below it —
-// fine print next to big bold text. Downscaling the whole frame for
-// speed shrinks that already-small text past the point OCR can read it
-// reliably, even though the (much larger) verse body still comes through
-// fine. Rather than ask the user to mark where it is, this re-reads just
-// the top portion of the frame — where it's consistently been in every
-// capture — at a sharply upscaled size, as a second pass only run when
-// the full-frame pass didn't already find a reference.
-//
-// `fraction` controls how much of the frame's height that strip covers.
-// Confirmed directly (synthetic slide with the reference positioned
-// lower than an earlier, shorter strip covered): cropping even slightly
-// too short clips the reference line vertically and produces exactly
-// the kind of unreadable fragments reported ("Proverb" / "I" / "SG)"
-// instead of "Proverbes 18:21 (LSG)") — the fix was a taller strip, not
-// better OCR tuning. A fixed contrast/gamma preprocessing pass was also
-// tried and measurably made Tesseract's LSTM engine *worse* at reading
-// otherwise-clear text, so it was dropped rather than shipped on theory
-// alone.
-function captureTopStrip(video: HTMLVideoElement, fraction = 0.35): HTMLCanvasElement | null {
+// The reference (e.g. "Jean 1:12 (LSG)") is always printed in a visibly
+// smaller font than the verse body around it — that holds regardless of
+// where it actually sits, which (confirmed directly) moves up or down
+// depending on how many lines the verse body takes, since WorshipTools
+// vertically centers the whole text block as a group. A fixed crop region
+// was a guess that broke on taller/shorter verses; finding the line with
+// the smallest bounding box among everything Tesseract found on the full
+// frame locates it directly, however many lines of body text surround it.
+// Ignores near-empty detections (stray punctuation, noise) so a genuine
+// short word isn't mistaken for the smallest "real" line.
+function findSmallestCandidateLine(lines: OcrLine[]): OcrLine | null {
+  const candidates = lines.filter((l) => l.text.replace(/\s+/g, "").length >= 4);
+  if (candidates.length === 0) return null;
+  return candidates.reduce((best, line) => {
+    const h = line.bbox.y1 - line.bbox.y0;
+    const bestH = best.bbox.y1 - best.bbox.y0;
+    return h < bestH ? line : best;
+  });
+}
+
+// Crops a generous margin around one detected line's bounding box —
+// mapped from the (possibly downscaled) canvas it was found on back to
+// the video's native resolution — and upscales it well above its native
+// size, the same way a manually-positioned crop would have, except aimed
+// automatically at wherever the reference actually turned out to be this
+// time instead of a fixed guess.
+function captureAroundLine(
+  video: HTMLVideoElement,
+  line: OcrLine,
+  sourceWidth: number,
+  sourceHeight: number
+): HTMLCanvasElement | null {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  if (!vw || !vh) return null;
-  const stripHeight = Math.round(vh * fraction);
-  if (stripHeight <= 0) return null;
-  const scale = Math.max(1, 420 / stripHeight);
+  if (!vw || !vh || !sourceWidth || !sourceHeight) return null;
+  const scaleX = vw / sourceWidth;
+  const scaleY = vh / sourceHeight;
+  const lineHeight = (line.bbox.y1 - line.bbox.y0) * scaleY;
+  const lineWidth = (line.bbox.x1 - line.bbox.x0) * scaleX;
+  const padY = lineHeight * 1.5;
+  const padX = Math.max(lineWidth * 0.5, vw * 0.05);
+  const sx = Math.max(0, line.bbox.x0 * scaleX - padX);
+  const sy = Math.max(0, line.bbox.y0 * scaleY - padY);
+  const sw = Math.min(vw - sx, lineWidth + 2 * padX);
+  const sh = Math.min(vh - sy, lineHeight + 2 * padY);
+  if (sw <= 0 || sh <= 0) return null;
+  const scale = Math.max(1, 420 / sh);
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(vw * scale);
-  canvas.height = Math.round(stripHeight * scale);
+  canvas.width = Math.round(sw * scale);
+  canvas.height = Math.round(sh * scale);
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(video, 0, 0, vw, stripHeight, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+// Last-resort fallback for when the full-frame pass found no text lines
+// at all to target (a blank/transition frame, say) — covers a generous
+// middle band of the frame rather than guessing a single fixed position.
+function captureFallbackBand(video: HTMLVideoElement): HTMLCanvasElement | null {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const bandHeight = Math.round(vh * 0.6);
+  const scale = Math.max(1, 500 / bandHeight);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(vw * scale);
+  canvas.height = Math.round(bandHeight * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(video, 0, Math.round(vh * 0.1), vw, bandHeight, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
 
@@ -128,9 +169,13 @@ export interface WorshipToolsSyncProps {
   // "add to déroulé + show live" flow, exactly as if the user had clicked
   // a search result themselves.
   onVerseDetected: (reference: string, text: string, version: string) => void;
+  // Fired once no reference could be found for two polls in a row —
+  // WorshipTools has most likely moved on to something that isn't a
+  // Bible verse. The parent is expected to switch to blackout.
+  onNoReferenceDetected?: () => void;
 }
 
-export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncProps) {
+export default function WorshipToolsSync({ onVerseDetected, onNoReferenceDetected }: WorshipToolsSyncProps) {
   const [available, setAvailable] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [settings, setSettings] = useState<PersistedSettings>(() => loadSettings());
@@ -154,6 +199,8 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const detectorRef = useRef(new StableDetector(2));
   const frameSigRef = useRef<{ sig: number; since: number } | null>(null);
+  const noReferenceStreakRef = useRef(0);
+  const blackoutFiredRef = useRef(false);
   // Other imported versions get loaded lazily and cached here the first
   // time WorshipTools is seen displaying them, so switching translations
   // mid-service doesn't mean reloading one from disk on every single poll.
@@ -237,6 +284,8 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       updateSettings({ sourceId: source.id, sourceName: source.name });
       detectorRef.current.reset();
       frameSigRef.current = null;
+      noReferenceStreakRef.current = 0;
+      blackoutFiredRef.current = false;
       setFrozenCapture(false);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : "Échec de la capture de cette source.");
@@ -301,10 +350,13 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
           }
         }
 
-        const { recognizeText } = await import("@/lib/ocrEngine");
+        const { recognizeDetailed } = await import("@/lib/ocrEngine");
         let text: string;
+        let lines: OcrLine[];
         try {
-          text = await recognizeText(frame);
+          const first = await recognizeDetailed(frame);
+          text = first.text;
+          lines = first.lines;
           setOcrError(null);
         } catch (err) {
           if (cancelled) return;
@@ -343,32 +395,61 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
         let result = await tryResolve(text);
         if (!result.detected) {
           // The reference is consistently smaller text than the verse
-          // body, so it can be unreadable in the downscaled full frame
-          // even when the body OCR'd fine — re-read just the top strip,
-          // upscaled, before giving up on this poll. Tried several times
-          // a beat apart: switching the background video in WorshipTools
-          // can leave the captured frame showing a stale/blended mix of
-          // the old and new background for a second or more (a
-          // compositor-level glitch, not an OCR problem), and spacing
-          // retries out over ~2 seconds gives it time to settle rather
-          // than just catching the same bad frame five times in a row.
+          // body, so it's often unreadable in the downscaled full frame
+          // even when the body OCR'd fine. Rather than guess a fixed
+          // position for it (broke on verses with a different number of
+          // lines, since the whole text block sits vertically centered
+          // as a group), locate whichever line Tesseract found with the
+          // smallest bounding box — that's consistently the reference,
+          // whatever the verse's length — and re-read just around it,
+          // upscaled. Retried a few times a beat apart: switching the
+          // background video in WorshipTools can leave the captured frame
+          // showing a stale/blended mix of the old and new background for
+          // a second or more (a compositor-level glitch, not an OCR
+          // problem), and re-capturing a fresh frame + fresh lines each
+          // attempt gives it time to settle rather than just retargeting
+          // the same bad frame six times in a row.
+          let currentLines = lines;
+          let currentFrameW = frame.width;
+          let currentFrameH = frame.height;
           for (let attempt = 0; attempt < 6 && !result.detected; attempt++) {
-            if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
-            if (cancelled) return;
-            // Escalate how tall a strip gets captured on later attempts,
-            // in case this particular theme places the reference lower
-            // than the default 35% already covers.
-            const stripFraction = attempt < 3 ? 0.35 : 0.5;
-            const topStrip = captureTopStrip(video, stripFraction);
-            if (!topStrip) break;
-            try {
-              const topText = await recognizeText(topStrip);
+            if (attempt > 0) {
+              await new Promise((r) => setTimeout(r, 400));
               if (cancelled) return;
-              text = text ? `${text}\n---\n${topText}` : topText;
-              const topResult = await tryResolve(topText);
-              if (topResult.detected) result = topResult;
-              else if (!result.versionLabel && topResult.versionLabel) {
-                result = { ...result, versionLabel: topResult.versionLabel };
+              const freshFrame = captureFullFrame(video);
+              if (freshFrame) {
+                try {
+                  const fresh = await recognizeDetailed(freshFrame);
+                  currentLines = fresh.lines;
+                  currentFrameW = freshFrame.width;
+                  currentFrameH = freshFrame.height;
+                  text = text ? `${text}\n---\n${fresh.text}` : fresh.text;
+                  const freshResult = await tryResolve(fresh.text);
+                  if (freshResult.detected) {
+                    result = freshResult;
+                    break;
+                  } else if (!result.versionLabel && freshResult.versionLabel) {
+                    result = { ...result, versionLabel: freshResult.versionLabel };
+                  }
+                } catch {
+                  // Keep the previous lines/frame dimensions and try
+                  // targeting with those instead of giving up this round.
+                }
+              }
+            }
+            const candidateLine = findSmallestCandidateLine(currentLines);
+            const targeted = candidateLine
+              ? captureAroundLine(video, candidateLine, currentFrameW, currentFrameH)
+              : captureFallbackBand(video);
+            if (!targeted) continue;
+            try {
+              const targetedResult = await recognizeDetailed(targeted);
+              if (cancelled) return;
+              text = text ? `${text}\n---\n${targetedResult.text}` : targetedResult.text;
+              const resolved = await tryResolve(targetedResult.text);
+              if (resolved.detected) result = resolved;
+              else if (!result.versionLabel && resolved.versionLabel) {
+                result = { ...result, versionLabel: resolved.versionLabel };
               }
             } catch {
               // The full-frame pass above already succeeded (or this
@@ -383,6 +464,23 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
         setLastOcrText(text);
         setLastParsedReference(result.detected?.reference ?? null);
         setDetectedVersionLabel(result.versionLabel);
+
+        if (result.detected) {
+          noReferenceStreakRef.current = 0;
+          blackoutFiredRef.current = false;
+        } else {
+          noReferenceStreakRef.current += 1;
+          // WorshipTools has likely moved on to something that isn't a
+          // Bible verse (announcements, lyrics...) — stop showing the
+          // last verse indefinitely once that's been true for more than
+          // one poll in a row (a single miss is routine OCR noise, not
+          // evidence the slide actually changed).
+          if (noReferenceStreakRef.current >= 2 && !blackoutFiredRef.current) {
+            blackoutFiredRef.current = true;
+            onNoReferenceDetected?.();
+          }
+        }
+
         const fired = detectorRef.current.feed(result.detected);
         if (fired) {
           setLastDetection({ reference: fired.reference, at: Date.now() });
@@ -396,7 +494,7 @@ export default function WorshipToolsSync({ onVerseDetected }: WorshipToolsSyncPr
       cancelled = true;
       clearInterval(id);
     };
-  }, [settings.enabled, settings.versionName, stream, verses, importedNames, onVerseDetected]);
+  }, [settings.enabled, settings.versionName, stream, verses, importedNames, onVerseDetected, onNoReferenceDetected]);
 
   const canEnable = Boolean(stream && verses && verses.length > 0);
   const previewDataUrl = useMemo(() => {

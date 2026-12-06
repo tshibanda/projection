@@ -55,14 +55,41 @@ async function getWorker() {
   return workerPromise;
 }
 
-// Recognizes text from a canvas (the full captured frame). Lets failures
-// propagate — the caller polls repeatedly anyway, and needs to know when
-// a read actually failed (vs. genuinely found no text) to surface it
-// instead of silently doing nothing forever.
-export async function recognizeText(source: HTMLCanvasElement): Promise<string> {
+export interface OcrLine {
+  text: string;
+  bbox: { x0: number; y0: number; x1: number; y1: number };
+}
+
+export interface OcrResult {
+  text: string;
+  // One entry per text line Tesseract found, each with its own pixel
+  // bounding box in the coordinates of whatever canvas was recognized —
+  // lets a caller locate a specific line (e.g. "whichever one is
+  // smallest") and re-read just that region, instead of assuming a fixed
+  // position for it.
+  lines: OcrLine[];
+}
+
+// Recognizes a canvas and also returns per-line bounding boxes. Lets
+// failures propagate — the caller polls repeatedly anyway, and needs to
+// know when a read actually failed (vs. genuinely found no text) to
+// surface it instead of silently doing nothing forever.
+export async function recognizeDetailed(source: HTMLCanvasElement): Promise<OcrResult> {
   const worker = await getWorker();
   const { data } = await worker.recognize(source);
-  return data.text ?? "";
+  const lines: OcrLine[] = [];
+  for (const block of data.blocks ?? []) {
+    for (const para of block.paragraphs ?? []) {
+      for (const line of para.lines ?? []) {
+        lines.push({ text: line.text, bbox: line.bbox });
+      }
+    }
+  }
+  return { text: data.text ?? "", lines };
+}
+
+export async function recognizeText(source: HTMLCanvasElement): Promise<string> {
+  return (await recognizeDetailed(source)).text;
 }
 
 export async function terminateOcrEngine(): Promise<void> {
