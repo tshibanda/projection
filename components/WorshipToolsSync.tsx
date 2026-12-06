@@ -74,16 +74,30 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
 // was a guess that broke on taller/shorter verses; finding the line with
 // the smallest bounding box among everything Tesseract found on the full
 // frame locates it directly, however many lines of body text surround it.
-// Ignores near-empty detections (stray punctuation, noise) so a genuine
-// short word isn't mistaken for the smallest "real" line.
-function findSmallestCandidateLine(lines: OcrLine[]): OcrLine | null {
-  const candidates = lines.filter((l) => l.text.replace(/\s+/g, "").length >= 4);
-  if (candidates.length === 0) return null;
-  return candidates.reduce((best, line) => {
-    const h = line.bbox.y1 - line.bbox.y0;
-    const bestH = best.bbox.y1 - best.bbox.y0;
-    return h < bestH ? line : best;
+//
+// Picking purely by size was itself unreliable — any other small text on
+// the slide (a watermark, a logo, a stray background pattern Tesseract
+// mistakes for a text line) can be smaller than the real reference and
+// win by size alone, which looked exactly like "random" failures. A
+// reference always contains at least one digit (the chapter:verse), so
+// candidates are now restricted to lines that do — ones that couldn't
+// possibly be the reference no longer compete for "smallest" at all.
+//
+// Returns more than one candidate (smallest first) rather than a single
+// best guess: on a busy/patterned background, Tesseract's segmentation
+// of exactly which pixels form "the smallest line" can vary slightly
+// read to read, so trying the next couple of candidates too (cheap —
+// they're all targeted re-reads of small regions) catches cases where
+// the single best guess wasn't quite it, instead of waiting a full retry
+// cycle for another attempt at the same ranking.
+function findCandidateLines(lines: OcrLine[], limit = 3): OcrLine[] {
+  const withDigits = lines.filter((l) => {
+    const compact = l.text.replace(/\s+/g, "");
+    return compact.length >= 4 && /\d/.test(compact);
   });
+  const pool = withDigits.length > 0 ? withDigits : lines.filter((l) => l.text.replace(/\s+/g, "").length >= 4);
+  const height = (l: OcrLine) => l.bbox.y1 - l.bbox.y0;
+  return [...pool].sort((a, b) => height(a) - height(b)).slice(0, limit);
 }
 
 // Crops a generous margin around one detected line's bounding box —
@@ -437,25 +451,29 @@ export default function WorshipToolsSync({ onVerseDetected, onNoReferenceDetecte
                 }
               }
             }
-            const candidateLine = findSmallestCandidateLine(currentLines);
-            const targeted = candidateLine
-              ? captureAroundLine(video, candidateLine, currentFrameW, currentFrameH)
-              : captureFallbackBand(video);
-            if (!targeted) continue;
-            try {
-              const targetedResult = await recognizeDetailed(targeted);
-              if (cancelled) return;
-              text = text ? `${text}\n---\n${targetedResult.text}` : targetedResult.text;
-              const resolved = await tryResolve(targetedResult.text);
-              if (resolved.detected) result = resolved;
-              else if (!result.versionLabel && resolved.versionLabel) {
-                result = { ...result, versionLabel: resolved.versionLabel };
+            const candidateLines = findCandidateLines(currentLines);
+            const targets = candidateLines.length > 0 ? candidateLines : [null];
+            for (const candidateLine of targets) {
+              if (result.detected) break;
+              const targeted = candidateLine
+                ? captureAroundLine(video, candidateLine, currentFrameW, currentFrameH)
+                : captureFallbackBand(video);
+              if (!targeted) continue;
+              try {
+                const targetedResult = await recognizeDetailed(targeted);
+                if (cancelled) return;
+                text = text ? `${text}\n---\n${targetedResult.text}` : targetedResult.text;
+                const resolved = await tryResolve(targetedResult.text);
+                if (resolved.detected) result = resolved;
+                else if (!result.versionLabel && resolved.versionLabel) {
+                  result = { ...result, versionLabel: resolved.versionLabel };
+                }
+              } catch {
+                // The full-frame pass above already succeeded (or this
+                // poll would have returned already), so a failure here
+                // just means one fewer chance this round — not worth
+                // surfacing as an error.
               }
-            } catch {
-              // The full-frame pass above already succeeded (or this
-              // poll would have returned already), so a failure here
-              // just means one fewer chance this round — not worth
-              // surfacing as an error.
             }
           }
         }
