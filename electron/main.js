@@ -20,6 +20,22 @@ if (process.platform === "win32") {
   );
 }
 
+// Without this, launching VerseFlow a second time (e.g. once via `npm run
+// electron:dev` during testing and once via the installed app, or just
+// double-launching by habit) starts a second, completely independent
+// process. Both write to the same shared VerseFlowLIVERender.png on the
+// Desktop, so closing the window you can see does nothing to the other
+// instance still quietly running in the background — OBS's Image Source
+// keeps showing whatever that orphaned instance last rendered, which
+// looks exactly like "the display keeps going even though VerseFlow is
+// closed". Only the first instance gets the lock; every later launch
+// quits immediately instead of starting a second copy.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+  return;
+}
+
 const PORT = 4173;
 const LIVE_ASPECT_RATIO = 16 / 9;
 // Larger on Windows, where the live window is captured directly (Window
@@ -354,6 +370,16 @@ app.whenReady().then(async () => {
   } catch (err) {
     console.error("Failed to start the VerseFlow server:", err);
     app.quit();
+  }
+});
+
+// Fires in the FIRST instance when a second launch was blocked above —
+// brings the existing window forward instead of silently doing nothing,
+// so it's obvious the app was already running.
+app.on("second-instance", () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   }
 });
 
