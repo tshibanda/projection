@@ -66,46 +66,29 @@ function captureFullFrame(video: HTMLVideoElement): HTMLCanvasElement | null {
   return canvas;
 }
 
-// The reference (e.g. "Jean 1:12 (LSG)") is always printed in a visibly
-// smaller font than the verse body around it — that holds regardless of
-// where it actually sits, which (confirmed directly) moves up or down
-// depending on how many lines the verse body takes, since WorshipTools
-// vertically centers the whole text block as a group. A fixed crop region
-// was a guess that broke on taller/shorter verses; finding the line with
-// the smallest bounding box among everything Tesseract found on the full
-// frame locates it directly, however many lines of body text surround it.
-//
-// Picking purely by size was itself unreliable — any other small text on
-// the slide (a watermark, a logo, a stray background pattern Tesseract
-// mistakes for a text line) can be smaller than the real reference and
-// win by size alone, which looked exactly like "random" failures. A
-// reference always contains at least one digit (the chapter:verse), so
-// candidates are now restricted to lines that do — ones that couldn't
-// possibly be the reference no longer compete for "smallest" at all.
-//
-// Returns more than one candidate (smallest first) rather than a single
-// best guess: on a busy/patterned background, Tesseract's segmentation
-// of exactly which pixels form "the smallest line" can vary slightly
-// read to read, so trying the next couple of candidates too (cheap —
-// they're all targeted re-reads of small regions) catches cases where
-// the single best guess wasn't quite it, instead of waiting a full retry
-// cycle for another attempt at the same ranking.
-function findCandidateLines(lines: OcrLine[], limit = 3): OcrLine[] {
-  const withDigits = lines.filter((l) => {
-    const compact = l.text.replace(/\s+/g, "");
-    return compact.length >= 4 && /\d/.test(compact);
-  });
-  const pool = withDigits.length > 0 ? withDigits : lines.filter((l) => l.text.replace(/\s+/g, "").length >= 4);
-  const height = (l: OcrLine) => l.bbox.y1 - l.bbox.y0;
-  return [...pool].sort((a, b) => height(a) - height(b)).slice(0, limit);
+// Confirmed directly by the user watching their own slides: the
+// reference is always the first (topmost) line of the whole text block,
+// whatever its size or how many lines of verse body follow it — which is
+// a far more reliable signal than picking "the smallest line". Picking by
+// size broke in a very specific way: when Tesseract's own segmentation
+// split the reference into fragments (e.g. a stray "e" plus a separate
+// ":17 (LSG)", losing "Psaumes 22" in between), the smallest *fragment*
+// would win, and cropping tightly around just that fragment's own narrow
+// bounding box baked the missing text out of the re-read entirely. Using
+// position instead of size, and cropping the FULL WIDTH of the frame at
+// that line's height (not just around its own possibly-incomplete box),
+// means a fragmented detection no longer matters — whatever else is on
+// that same horizontal band gets captured too.
+function findTopmostCandidateLine(lines: OcrLine[]): OcrLine | null {
+  const candidates = lines.filter((l) => l.text.replace(/\s+/g, "").length >= 2);
+  if (candidates.length === 0) return null;
+  return candidates.reduce((best, line) => (line.bbox.y0 < best.bbox.y0 ? line : best));
 }
 
-// Crops a generous margin around one detected line's bounding box —
-// mapped from the (possibly downscaled) canvas it was found on back to
-// the video's native resolution — and upscales it well above its native
-// size, the same way a manually-positioned crop would have, except aimed
-// automatically at wherever the reference actually turned out to be this
-// time instead of a fixed guess.
+// Crops the full width of the frame across the vertical band one
+// detected line occupies — mapped from the (possibly downscaled) canvas
+// it was found on back to the video's native resolution — with generous
+// padding, and upscales it well above its native size.
 function captureAroundLine(
   video: HTMLVideoElement,
   line: OcrLine,
@@ -115,26 +98,21 @@ function captureAroundLine(
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh || !sourceWidth || !sourceHeight) return null;
-  const scaleX = vw / sourceWidth;
   const scaleY = vh / sourceHeight;
   const lineHeight = (line.bbox.y1 - line.bbox.y0) * scaleY;
-  const lineWidth = (line.bbox.x1 - line.bbox.x0) * scaleX;
   const padY = lineHeight * 1.5;
-  const padX = Math.max(lineWidth * 0.5, vw * 0.05);
-  const sx = Math.max(0, line.bbox.x0 * scaleX - padX);
   const sy = Math.max(0, line.bbox.y0 * scaleY - padY);
-  const sw = Math.min(vw - sx, lineWidth + 2 * padX);
   const sh = Math.min(vh - sy, lineHeight + 2 * padY);
-  if (sw <= 0 || sh <= 0) return null;
+  if (sh <= 0) return null;
   const scale = Math.max(1, 420 / sh);
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(sw * scale);
+  canvas.width = Math.round(vw * scale);
   canvas.height = Math.round(sh * scale);
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(video, 0, sy, vw, sh, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
 
@@ -451,14 +429,11 @@ export default function WorshipToolsSync({ onVerseDetected, onNoReferenceDetecte
                 }
               }
             }
-            const candidateLines = findCandidateLines(currentLines);
-            const targets = candidateLines.length > 0 ? candidateLines : [null];
-            for (const candidateLine of targets) {
-              if (result.detected) break;
-              const targeted = candidateLine
-                ? captureAroundLine(video, candidateLine, currentFrameW, currentFrameH)
-                : captureFallbackBand(video);
-              if (!targeted) continue;
+            const candidateLine = findTopmostCandidateLine(currentLines);
+            const targeted = candidateLine
+              ? captureAroundLine(video, candidateLine, currentFrameW, currentFrameH)
+              : captureFallbackBand(video);
+            if (targeted) {
               try {
                 const targetedResult = await recognizeDetailed(targeted);
                 if (cancelled) return;
